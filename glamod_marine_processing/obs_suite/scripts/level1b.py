@@ -68,6 +68,7 @@ from _utilities import (
     script_setup,
     write_cdm_tables,
 )
+from marine_qc import duplicate_check, flag_duplicates, get_duplicates
 
 reload(logging)  # This is to override potential previous config of logging
 
@@ -80,6 +81,22 @@ def drop_qualities(df, drop_dict):
         df = df[~df[column].isin(values)]
 
     return df
+
+
+def rename_keys(data, rename):
+    """Rename keys recursively in a python dictionary."""
+    if isinstance(data, dict):
+        return {
+            rename.get(key, key): rename_keys(value, rename)
+            for key, value in data.items()
+        }
+
+    elif isinstance(data, list):
+        return [rename_keys(item, rename) for item in data]
+
+    if data in rename.keys():
+        return rename[data]
+    return data
 
 
 # MAIN ------------------------------------------------------------------------
@@ -114,6 +131,16 @@ ql_dict = {table: {} for table in params.cdm_tables}
 # Do the data processing ------------------------------------------------------
 isChange = "1"
 dupNotEval = "4"
+renames_for_dupdetection = {
+    "primary_station_id": "station_id",
+    "longitude": "lon",
+    "latitude": "lat",
+    "report_timestamp": "date",
+    "station_speed": "vsi",
+    "station_course": "dsi",
+}
+
+params.duplicates = rename_keys(params.duplicates, renames_for_dupdetection)
 
 # 1. Do it a table at a time....
 try:
@@ -246,10 +273,17 @@ for table in tables:
         if params.correction_version == "null":
             if params.drop_qualities:
                 table_db.data = drop_qualities(table_db, params.drop_qualities)
-            table_db.duplicate_check(**params.duplicates, inplace=True)
-            table_db.flag_duplicates(inplace=True)
+            data = table_db.data.copy()
+            data = data.rename(columns=renames_for_dupdetection)
+            print(params.duplicates)
+            detected = duplicate_check(data=data, **params.duplicates)
+            dups = get_duplicates(detected=detected)
+            flags = flag_duplicates(detected=detected)
+            table_db["duplicate_status"] = flags
+            table_db["duplicates"] = dups
+            print(dups[flags == 1])
 
-        contains_info = table_db["duplicate_status"] != dupNotEval
+        contains_info = table_db["duplicate_status"].astype(str) != dupNotEval
         logging.info("Logging duplicate status info")
         if len(np.where(contains_info)[0]) > 0:
             counts = table_db["duplicate_status"].value_counts()
@@ -290,6 +324,9 @@ for table in tables:
             )
         )
         write_cdm_tables(params, table_db.loc[[source_mon_period]], tables=table)
+        write_cdm_tables(
+            params, table_db.loc[[source_mon_period]], tables=table, mode="csv"
+        )
 
         table_db.drop(source_mon_period, inplace=True)
         len_db_i = len_db

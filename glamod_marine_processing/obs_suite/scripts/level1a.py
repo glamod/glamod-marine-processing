@@ -145,9 +145,12 @@ if params.filter_reports_by:
     data_excluded["data"] = {}
     # 3.1. Select by report_filters options
     for k, v in params.filter_reports_by.items():
-        io_dict["not_selected"][k] = {}
         v_str = [str(v_) for v_ in v]
         logging.info("Selecting {} values: {}".format(k, ", ".join(v_str)))
+        if k not in data_in.columns:
+            logging.warning(f"{k} is not available; skip selecting ...")
+            continue
+        io_dict["not_selected"][k] = {}
         filter_location = tuple(k.split("."))
         col = filter_location[0] if len(filter_location) == 1 else filter_location
         selection = {col: v}

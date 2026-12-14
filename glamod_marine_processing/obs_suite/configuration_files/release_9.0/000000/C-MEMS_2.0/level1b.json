@@ -22,9 +22,9 @@
       "latitude": 0.005,
       "report_timestamp": 30
     },
-    "ignore_entries": {
-      "station_speed": "null",
-      "station_course": "null"
-    }
+    "ignore_nan_either": [
+      "station_speed",
+      "station_course"
+    ]
   }
 }

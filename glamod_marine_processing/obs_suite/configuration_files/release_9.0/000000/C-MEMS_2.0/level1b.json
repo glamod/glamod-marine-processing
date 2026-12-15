@@ -26,5 +26,13 @@
       "station_speed",
       "station_course"
     ]
+  },
+  "additional": {
+    "observations-sst": {
+      "observation_value": 0.1
+    },
+    "observations-slp": {
+      "observation_value": 10
+    }
   }
 }

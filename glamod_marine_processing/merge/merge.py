@@ -38,9 +38,14 @@ def concat_unknow_date_files(idir, odir, table, release, update, prev_deck_list)
         time_axis = "report_timestamp"
     else:
         time_axis = "date_time"
+
+    year_month_dict = {}
     for prev_deck in prev_deck_list:
         table_dir = os.path.join(idir, prev_deck)
-        table_df = read_tables(table_dir, cdm_subset=table)
+        try:
+            table_df = read_tables(table_dir, cdm_subset=table, extension="pq")
+        except ValueError:  # noqa: S112
+            continue
         if table_df.empty:
             continue
         next = False
@@ -52,13 +57,22 @@ def concat_unknow_date_files(idir, odir, table, release, update, prev_deck_list)
             continue
         year_month = get_year_month(table_df, time_axis)
         for ym, df in table_df.groupby(year_month):
-            oname = os.path.join(odir, f"{table}-{ym}-{release}-{update}.psv")
-            header = None
-            mode = "a"
-            if not os.path.isfile(oname):
-                mode = "w"
-                header = df.columns
-            df.to_csv(oname, sep="|", header=header, mode=mode, index=False)
+            ym = str(ym)
+            oname = os.path.join(
+                odir, f"{table}-{ym}-{release}-{update}_{prev_deck}.pq"
+            )
+            df.to_parquet(oname, engine="pyarrow", compression="snappy")
+            if ym in year_month_dict.keys():
+                year_month_dict[ym].append(oname)
+            else:
+                year_month_dict[ym] = [oname]
+
+    for ym, filenames in year_month_dict.items():
+        df = pd.concat(
+            [pd.read_parquet(filename) for filename in filenames], ignore_index=True
+        )
+        oname = os.path.join(odir, f"{table}-{ym}-{release}-{update}.pq")
+        df.to_parquet(oname, engine="pyarrow", compression="snappy", index=False)
 
 
 def concat_known_date_files(idir, odir, table, release, update, prev_deck_list):
@@ -139,7 +153,6 @@ def merge(
         "update": update,
         "prev_deck_list": prev_deck_list,
     }
-
     if parallel is True:
         Parallel(n_jobs=len(tables))(
             delayed(concat_func)(table=table, **kwargs) for table in tables

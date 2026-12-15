@@ -64,8 +64,7 @@ from importlib import reload
 import numpy as np
 import pandas as pd
 from _utilities import FFS, chunksizes, date_handler, save_quicklook, script_setup
-from cdm_reader_mapper import read_mdf
-from cdm_reader_mapper.cdm_mapper import properties
+from cdm_reader_mapper import properties, read_mdf
 from cdm_reader_mapper.common import inspect
 
 import glamod_marine_processing.obs_suite.modules.blacklisting as blacklist_funcs
@@ -146,9 +145,12 @@ if params.filter_reports_by:
     data_excluded["data"] = {}
     # 3.1. Select by report_filters options
     for k, v in params.filter_reports_by.items():
-        io_dict["not_selected"][k] = {}
         v_str = [str(v_) for v_ in v]
         logging.info("Selecting {} values: {}".format(k, ", ".join(v_str)))
+        if k not in data_in.columns:
+            logging.warning(f"{k} is not available; skip selecting ...")
+            continue
+        io_dict["not_selected"][k] = {}
         filter_location = tuple(k.split("."))
         col = filter_location[0] if len(filter_location) == 1 else filter_location
         selection = {col: v}
@@ -299,7 +301,6 @@ if params.generic_ids:
             )
         else:
             gnrc_dict["header"] = gnrc_mask
-
 
 # 3. Map to common data model and output files
 if process:

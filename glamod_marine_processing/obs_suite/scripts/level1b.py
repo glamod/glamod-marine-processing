@@ -68,6 +68,7 @@ from _utilities import (
     script_setup,
     write_cdm_tables,
 )
+from marine_qc import duplicate_check, flag_duplicates, get_duplicates
 
 reload(logging)  # This is to override potential previous config of logging
 
@@ -82,95 +83,80 @@ def drop_qualities(df, drop_dict):
     return df
 
 
-# MAIN ------------------------------------------------------------------------
-# Process input and set up some things ----------------------------------------
-logging.basicConfig(
-    format="%(levelname)s\t[%(asctime)s](%(filename)s)\t%(message)s",
-    level=logging.INFO,
-    datefmt="%Y%m%d %H:%M:%S",
-    filename=None,
-)
+def rename_keys(data, rename):
+    """Rename keys recursively in a python dictionary."""
+    if isinstance(data, dict):
+        return {
+            rename.get(key, key): rename_keys(value, rename)
+            for key, value in data.items()
+        }
 
-process_options = [
-    "correction_version",
-    "corrections",
-    "histories",
-    "duplicates",
-    "drop_qualities",
-    "delete_no_obs",
-]
-params = script_setup(process_options, sys.argv)
-cor_ext = ".txt.gz"
+    elif isinstance(data, list):
+        return [rename_keys(item, rename) for item in data]
 
-if params.correction_version != "null":
-    L1b_main_corrections = os.path.join(
-        params.data_path, "datasets", "NOC_corrections", params.correction_version
-    )
-    logging.info(f"Setting corrections path to {L1b_main_corrections}")
-    paths_exist(L1b_main_corrections)
+    if data in rename.keys():
+        return rename[data]
+    return data
 
-ql_dict = {table: {} for table in params.cdm_tables}
 
-# Do the data processing ------------------------------------------------------
-isChange = "1"
-dupNotEval = "4"
-
-# 1. Do it a table at a time....
-try:
-    history_tstmp = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M:%S")
-except AttributeError:  # for python < 3.11
-    history_tstmp = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-
-tables = params.cdm_tables
-obs_tables = [table for table in tables if table != "header"]
-if params.delete_no_obs is True:
+def delete_no_obs():
+    """Delete header information without any observations."""
     report_ids = pd.Series()
     for table in obs_tables:
-        db_ = read_cdm_tables(params, table)
-        if not db_.empty:
-            db_.data = db_[table]
-            report_ids = pd.concat([report_ids, db_["report_id"]], ignore_index=True)
+        table_db = read_cdm_tables(params, table)
+        if not table_db.empty:
+            table_db.data = table_db[table]
+            report_ids = pd.concat(
+                [report_ids, table_db["report_id"]], ignore_index=True
+            )
     report_ids = report_ids.drop_duplicates().reset_index(drop=True)
+    table_header = read_cdm_tables(params, "header")
+    table_header.data = table_header[table_header.index.isin(report_ids)]
+    write_cdm_tables(params, table_header, tables="header")
 
-for table in tables:
-    datetime_col = "report_timestamp" if table == "header" else "date_time"
-    logging.info(params.prev_level_path)
-    logging.info(params.prev_fileID)
-    logging.info(table)
-    table_db = read_cdm_tables(params, table)
+
+def track_duplicate_status(table_header):
+    """Track duplicate status."""
+    ql_dict["duplicates"] = {}
+    contains_info = table_header["duplicate_status"].astype(str) != dupNotEval
+    logging.info("Logging duplicate status info")
+    if len(np.where(contains_info)[0]) > 0:
+        counts = table_header["duplicate_status"].value_counts()
+        for k in counts.index:
+            ql_dict["duplicates"][k] = int(
+                counts.loc[k]
+            )  # otherwise prints null to json!!!
+    else:
+        ql_dict["duplicates"][dupNotEval] = ql_dict["header"]["read"]
+
+
+def adjust_noc_corrections(table_db, ql_dict_table, L1b_main_corrections):
+    """Adjust NOC corrections."""
+    ql_dict_table["read"] = len(table_db)
 
     if table_db.empty:
-        logging.warning(f"Empty or non-existing table {table}")
-        ql_dict[table]["read"] = 0
-        continue
+        return table_db
 
     table_db.data = table_db[table]
     table_db.set_index("report_id", inplace=True, drop=False)
-    if table == "header" and params.delete_no_obs is True:
-        logging.info("Delete header information without any observations.")
-        table_db.data = table_db[table_db.index.isin(report_ids)]
 
-    ql_dict[table]["read"] = len(table_db)
-    if params.corrections is None:
-        table_corrections = {}
+    if "observations" in table and "observations" in params.corrections.keys():
+        table_corrections = params.corrections.get("observations")
     else:
-        if "observations" in table and "observations" in params.corrections.keys():
-            table_corrections = params.corrections.get("observations")
-        else:
-            table_corrections = params.corrections.get(table)
+        table_corrections = params.corrections.get("header")
 
     if len(table_corrections) == 0:
-        logging.warning(f"No corrections defined for table {table}")
+        logging.warning("No corrections defined for this table")
+        return table_db
 
-    ql_dict[table]["date leak out"] = {}
-    ql_dict[table]["corrections"] = {}
+    ql_dict_table["corrections"] = {}
 
     for column, elements in table_corrections.items():
         directories = elements.get("dir")
         position = elements.get("pos")
         changed = elements.get("changed")
 
-        ql_dict[table]["corrections"][column] = {"applied": 1, "number": 0}
+        ql_dict_table["corrections"][column] = {"applied": 1, "number": 0}
         logging.info(f"Applying corrections for element {column}")
         columns = ["report_id", column]
         usecols = [0, position]
@@ -220,11 +206,11 @@ for table in tables:
             continue
 
         correction_df = correction_df.replace("{}", None)
-        ql_dict[table]["corrections"][column]["applied"] = 0
+        ql_dict_table["corrections"][column]["applied"] = 0
         table_db[column].loc[change_indexes] = correction_df[column]
 
         number = len(correction_df)
-        ql_dict[table]["corrections"][column]["number"] = number
+        ql_dict_table["corrections"][column]["number"] = number
         logging.info(f"No. of corrections applied {number}")
         # THIS IS A DIRTY THING TO DO, BUT WILL LEAVE IT AS IT IS FOR THIS RUN:
         # we only keep a lineage of the changes applied to the header
@@ -236,37 +222,12 @@ for table in tables:
                 + f"; {history_tstmp}. {hist_add}"
             )
 
-    if table_db.empty:
-        logging.warning("Empty table {table}")
-        continue
+    return table_db
 
-    # Track duplicate status
-    if table == "header":
-        ql_dict["duplicates"] = {}
-        if params.correction_version == "null":
-            if params.drop_qualities:
-                table_db.data = drop_qualities(table_db, params.drop_qualities)
-            table_db.duplicate_check(**params.duplicates, inplace=True)
-            table_db.flag_duplicates(inplace=True)
 
-        contains_info = table_db["duplicate_status"] != dupNotEval
-        logging.info("Logging duplicate status info")
-        if len(np.where(contains_info)[0]) > 0:
-            counts = table_db["duplicate_status"].value_counts()
-            for k in counts.index:
-                ql_dict["duplicates"][k] = int(
-                    counts.loc[k]
-                )  # otherwise prints null to json!!!
-        else:
-            ql_dict["duplicates"][dupNotEval] = ql_dict[table]["read"]
-
-    # Now get ready to write out, extracting eventual leaks of data to a different monthly table
-    # cdm_columns = cdm_tables.get(table).keys()
-    # BECAUSE LIZ'S datetimes have UTC info:
-    # ValueError: Tz-aware datetime.datetime cannot be converted to datetime64 unless utc=True
-    if table_db.empty:
-        continue
-
+def extract_leaks_of_data(table_db, ql_dict_table):
+    """Extract leaks of data."""
+    datetime_col = "report_timestamp" if table == "header" else "date_time"
     table_db.data["monthly_period"] = pd.to_datetime(
         table_db[datetime_col], errors="coerce", utc=True
     ).dt.to_period("M")
@@ -294,9 +255,9 @@ for table in tables:
         table_db.drop(source_mon_period, inplace=True)
         len_db_i = len_db
         len_db = len(table_db)
-        ql_dict[table]["total"] = len_db_i - len_db
+        ql_dict_table["total"] = len_db_i - len_db
     else:
-        ql_dict[table]["total"] = 0
+        ql_dict_table["total"] = 0
         logging.warning(
             "No original period ({}) data found in table {} after datetime reordering".format(
                 source_mon_period.strftime("%Y-%m"), table
@@ -325,12 +286,130 @@ for table in tables:
             table_db.drop(leak, inplace=True)
             len_db_i = len_db
             len_db = len(table_db)
-            ql_dict[table]["date leak out"][leak.strftime("%Y-%m")] = len_db_i - len_db
-        ql_dict[table]["date leak out"]["total"] = sum(
-            [v for k, v in ql_dict[table]["date leak out"].items()]
+            ql_dict_table["date leak out"][leak.strftime("%Y-%m")] = len_db_i - len_db
+        ql_dict_table["date leak out"]["total"] = sum(
+            [v for k, v in ql_dict_table["date leak out"].items()]
         )
     else:
-        ql_dict[table]["date leak out"]["total"] = 0
+        ql_dict_table["date leak out"]["total"] = 0
+
+
+# MAIN ------------------------------------------------------------------------
+# Process input and set up some things ----------------------------------------
+logging.basicConfig(
+    format="%(levelname)s\t[%(asctime)s](%(filename)s)\t%(message)s",
+    level=logging.INFO,
+    datefmt="%Y%m%d %H:%M:%S",
+    filename=None,
+)
+
+process_options = [
+    "correction_version",
+    "corrections",
+    "histories",
+    "duplicates",
+    "additional",
+    "drop_qualities",
+    "delete_no_obs",
+]
+params = script_setup(process_options, sys.argv)
+cor_ext = ".txt.gz"
+
+ql_dict = {table: {} for table in params.cdm_tables}
+
+# Do the data processing ------------------------------------------------------
+isChange = "1"
+dupNotEval = "4"
+renames_for_dupdetection = {
+    "primary_station_id": "station_id",
+    "longitude": "lon",
+    "latitude": "lat",
+    "report_timestamp": "date",
+    "station_speed": "vsi",
+    "station_course": "dsi",
+}
+
+params.duplicates = rename_keys(params.duplicates, renames_for_dupdetection)
+try:
+    history_tstmp = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M:%S")
+except AttributeError:  # for python < 3.11
+    history_tstmp = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+tables = params.cdm_tables
+obs_tables = [table for table in tables if table != "header"]
+
+# 1. Delete header information without any information if necessary....
+if params.delete_no_obs is True:
+    logging.info("Delete header information without any observations.")
+    delete_no_obs()
+
+# 2. Adjust NOC corrections if necessary; extract leaks of data to a different monthly table...
+if params.corrections is not None:
+    logging.info("Adjust NOC corrections.")
+    L1b_main_corrections = os.path.join(
+        params.data_path, "datasets", "NOC_corrections", params.correction_version
+    )
+    logging.info(f"Setting corrections path to {L1b_main_corrections}")
+    paths_exist(L1b_main_corrections)
+    for table in tables:
+        logging.info(params.prev_level_path)
+        logging.info(params.prev_fileID)
+        logging.info(table)
+        table_db = read_cdm_tables(params, table)
+        table_db = adjust_noc_corrections(
+            table_db, ql_dict[table], L1b_main_corrections
+        )
+
+        if table_db.empty:
+            logging.warning(f"Empty or non-existing table {table}")
+
+        if table == "header":
+            track_duplicate_status(table_db)
+
+        extract_leaks_of_data(table_db, ql_dict[table])
+        del table_db
+
+
+# 3. Do duplicate check...
+elif params.correction_version == "null":
+    logging.info("Do duplicate check...")
+    table_header = read_cdm_tables(params, "header")
+    table_header.data = table_header[table]
+    if params.drop_qualities:
+        table_header.data = drop_qualities(table_header, params.drop_qualities)
+
+    data = table_db.data.copy()
+    data = data.rename(columns=renames_for_dupdetection)
+
+    kwargs_duplicate = params.duplicates.copy()
+
+    for table in obs_tables:
+        table_db = read_cdm_tables(params, table)
+        if params.additional:
+            if table in params.additional:
+                for column, offset in params.additional[table].items():
+                    new_column = f"{table}_{column}"
+                    data[new_column] = table_db[column]
+                    if "offsets" in kwargs_duplicate:
+                        kwargs_duplicate["offsets"][new_column] = offset
+                    else:
+                        kwargs_duplicate["offsets"] = {new_column: offset}
+
+        write_cdm_tables(params, table_db, tables=table)
+        del table_db
+
+    detected = duplicate_check(data=data, **kwargs_duplicate)
+    dups = get_duplicates(detected=detected)
+    flags = flag_duplicates(detected=detected)
+    table_db["duplicate_status"] = flags
+    table_db["duplicates"] = dups
+
+    track_duplicate_status(table_header)
+
+    write_cdm_tables(params, table_header, tables="header")
+
+
+# 4. Track duplicate status...
 
 logging.info("Saving json quicklook")
 save_quicklook(params, ql_dict, date_handler)

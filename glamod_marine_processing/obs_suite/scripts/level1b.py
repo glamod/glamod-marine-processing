@@ -130,7 +130,7 @@ def track_duplicate_status(table_header):
         ql_dict["duplicates"][dupNotEval] = ql_dict["header"]["read"]
 
 
-def adjust_noc_corrections(table_db, ql_dict_table, L1b_main_corrections):
+def adjust_noc_corrections(table_db, table, ql_dict_table, L1b_main_corrections):
     """Adjust NOC corrections."""
     ql_dict_table["read"] = len(table_db)
 
@@ -225,7 +225,7 @@ def adjust_noc_corrections(table_db, ql_dict_table, L1b_main_corrections):
     return table_db
 
 
-def extract_leaks_of_data(table_db, ql_dict_table):
+def extract_leaks_of_data(table_db, table, ql_dict_table):
     """Extract leaks of data."""
     datetime_col = "report_timestamp" if table == "header" else "date_time"
     table_db.data["monthly_period"] = pd.to_datetime(
@@ -357,7 +357,7 @@ if params.corrections is not None:
         logging.info(table)
         table_db = read_cdm_tables(params, table)
         table_db = adjust_noc_corrections(
-            table_db, ql_dict[table], L1b_main_corrections
+            table_db, table, ql_dict[table], L1b_main_corrections
         )
 
         if table_db.empty:
@@ -366,7 +366,7 @@ if params.corrections is not None:
         if table == "header":
             track_duplicate_status(table_db)
 
-        extract_leaks_of_data(table_db, ql_dict[table])
+        extract_leaks_of_data(table_db, table, ql_dict[table])
         del table_db
 
 
@@ -374,11 +374,11 @@ if params.corrections is not None:
 elif params.correction_version == "null":
     logging.info("Do duplicate check...")
     table_header = read_cdm_tables(params, "header")
-    table_header.data = table_header[table]
+    table_header.data = table_header["header"]
     if params.drop_qualities:
         table_header.data = drop_qualities(table_header, params.drop_qualities)
 
-    data = table_db.data.copy()
+    data = table_header.data.copy()
     data = data.rename(columns=renames_for_dupdetection)
 
     kwargs_duplicate = params.duplicates.copy()
@@ -389,7 +389,7 @@ elif params.correction_version == "null":
             if table in params.additional:
                 for column, offset in params.additional[table].items():
                     new_column = f"{table}_{column}"
-                    data[new_column] = table_db[column]
+                    data[new_column] = table_db[(table, column)]
                     if "offsets" in kwargs_duplicate:
                         kwargs_duplicate["offsets"][new_column] = offset
                     else:
@@ -401,13 +401,12 @@ elif params.correction_version == "null":
     detected = duplicate_check(data=data, **kwargs_duplicate)
     dups = get_duplicates(detected=detected)
     flags = flag_duplicates(detected=detected)
-    table_db["duplicate_status"] = flags
-    table_db["duplicates"] = dups
+    table_header["duplicate_status"] = flags
+    table_header["duplicates"] = dups
 
     track_duplicate_status(table_header)
 
     write_cdm_tables(params, table_header, tables="header")
-
 
 # 4. Track duplicate status...
 
